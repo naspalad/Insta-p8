@@ -8,40 +8,85 @@ import {
   sendTextDM,
   sendCardDM,
   sendMediaDM,
+  sendButtonDM,
   sendSenderAction,
   replyToComment,
   fetchProfile,
   verifyIdOwnership,
   sleep,
-  buildFollowGateCard,
 } from "@/lib/instagram-api"
 import { generateAIReply } from "@/lib/ai-reply"
-import { bumpUnlockAttempt, clearUnlockAttempts, unlockKey } from "@/lib/unlock-tracking"
 
 const WEBHOOK_VERIFY_TOKEN = process.env.INSTAGRAM_WEBHOOK_VERIFY_TOKEN
-// Meta signs every webhook POST with HMAC-SHA256 of the raw body. Depending on app setup the
-// signing key is the Instagram app secret or the parent Meta app secret, so accept either.
-const APP_SECRETS = [process.env.INSTAGRAM_APP_SECRET, process.env.META_APP_SECRET].filter(
-  (s): s is string => Boolean(s),
-)
+const APP_SECRET = process.env.INSTAGRAM_APP_SECRET
 
 function isValidSignature(rawBody: string, signatureHeader: string | null): boolean {
-  if (APP_SECRETS.length === 0 || !signatureHeader?.startsWith("sha256=")) return false
+  if (!APP_SECRET || !signatureHeader?.startsWith("sha256=")) return false
   const received = signatureHeader.slice("sha256=".length)
-  return APP_SECRETS.some((secret) => {
-    const expected = crypto.createHmac("sha256", secret).update(rawBody, "utf8").digest("hex")
-    return (
-      received.length === expected.length &&
-      crypto.timingSafeEqual(Buffer.from(received, "utf8"), Buffer.from(expected, "utf8"))
-    )
-  })
+  const expected = crypto.createHmac("sha256", APP_SECRET).update(rawBody, "utf8").digest("hex")
+  return (
+    received.length === expected.length &&
+    crypto.timingSafeEqual(Buffer.from(received, "utf8"), Buffer.from(expected, "utf8"))
+  )
 }
 
 const DEFAULT_PUBLIC_REPLIES = ["Check your DMs! 📥", "Sent! 🔥", "Check inbox! ✨"]
 
-// Max times we'll send the gate card for an unverifiable follow status on a single unlock event.
-// After this, we send a single "couldn't verify your follow" message and stop spamming the user.
-const UNLOCK_GATE_MAX_ATTEMPTS = 3
+// ============================================================
+// FOLLOW GATE — teks bisa diubah lewat response_content aturan:
+//   gate_text          : pesan pertama ("follow dulu ya")
+//   not_follow_text    : pesan kalau klik "Udah follow" tapi belum follow
+//   gate_button_label  : tulisan tombol utama (maks 20 karakter)
+//   gate_link_label    : tulisan tombol link ke profil (maks 20 karakter)
+//   gate_show_follow_link : false untuk menyembunyikan tombol link profil
+// Pakai {username} di teks untuk menyisipkan nama akun kamu.
+// ============================================================
+const DEFAULT_GATE_TEXT =
+  "Haii 👋 Makasih sudah tertarik!\n\nSebelum aku kirim aksesnya, follow Instagram @{username} dulu yaa ✅\n(Jangan Private Account!)\n\nKalau udah, klik tombol di bawah ini ya 👇"
+const DEFAULT_NOT_FOLLOW_TEXT =
+  "Yah, kamu belum follow @{username} nih 😅\n\nFollow dulu ya, terus klik tombol di bawah ini lagi 👇"
+const DEFAULT_GATE_BUTTON = "Udah follow ✅"
+const DEFAULT_LINK_BUTTON = "Follow dulu"
+
+function fillUsername(text: string, username: string): string {
+  return String(text).replace(/\{username\}/g, username || "")
+}
+
+async function sendGate(
+  token: string,
+  recipient: { id?: string; comment_id?: string },
+  user: any,
+  ruleId: string,
+  content: any,
+  variant: "first" | "retry",
+) {
+  const rawText =
+    variant === "retry"
+      ? content.not_follow_text || DEFAULT_NOT_FOLLOW_TEXT
+      : content.gate_text || DEFAULT_GATE_TEXT
+  const text = fillUsername(rawText, user.username).slice(0, 640)
+
+  const buttons: any[] = []
+  if (content.gate_show_follow_link !== false) {
+    buttons.push({
+      type: "web_url",
+      title: String(content.gate_link_label || DEFAULT_LINK_BUTTON).slice(0, 20),
+      url: `https://instagram.com/${user.username}`,
+    })
+  }
+  buttons.push({
+    type: "postback",
+    title: String(content.gate_button_label || DEFAULT_GATE_BUTTON).slice(0, 20),
+    payload: `UNLOCK_CONTENT_${ruleId}`,
+  })
+
+  let result = await sendButtonDM(token, recipient, text, buttons)
+  if (!result.ok) {
+    console.warn("[webhook] button template gagal, fallback ke kartu biasa")
+    result = await sendCardDM(token, recipient, { title: text.slice(0, 80), buttons })
+  }
+  return result
+}
 
 export async function GET(request: NextRequest) {
   const searchParams = request.nextUrl.searchParams
@@ -75,17 +120,22 @@ function pickRandom<T>(arr: T[]): T {
 }
 
 function keywordMatches(triggerValue: string, text: string): boolean {
-  return triggerValue
+  if (!triggerValue) return false
+  const keywords = triggerValue
     .split(",")
     .map((k: string) => k.trim())
     .filter(Boolean)
-    .some((k: string) => {
-      try {
-        return new RegExp(`\\b${k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(text)
-      } catch {
-        return text.includes(k.toLowerCase())
-      }
-    })
+
+  // Wildcard "*" membalas semua komentar / DM yang masuk
+  if (keywords.includes("*")) return true
+
+  return keywords.some((k: string) => {
+    try {
+      return new RegExp(`\\b${k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(text)
+    } catch {
+      return text.includes(k.toLowerCase())
+    }
+  })
 }
 
 // ============================================================
@@ -136,60 +186,47 @@ function responsePreviewText(content: any): string {
 }
 
 // ============================================================
-// Instagram API Helper: Verifies actual follow status
-// API: GET https://graph.instagram.com/v21.0/{recipientId}?fields=is_user_follow_business
-// Returns:
-//   { follows: true, error: undefined }  → confirmed following
-//   { follows: false, error: undefined } → confirmed NOT following
-//   { follows: null, error: 'auth' } → auth/permission failure (401, 403) — fail CLOSED
-//   { follows: null, error: 'transient' } → transient failure (5xx, timeout) — fail OPEN
+// FOLLOW CHECK
+// GET /{IGSID}?fields=is_user_follow_business  (token akun yang sudah login)
+//   follows: true  -> sudah follow
+//   follows: false -> belum follow
+//   follows: null  -> Meta tidak mengizinkan / gagal dicek
 // ============================================================
-async function verifyFollowStatus(igScopedId: string, pageAccessToken: string): Promise<{ follows: boolean | null; error?: 'auth' | 'transient' }> {
+async function verifyFollowStatus(
+  igScopedId: string,
+  accessToken: string,
+): Promise<{ follows: boolean | null; error?: "auth" | "transient" }> {
   try {
-    const url = `https://graph.instagram.com/v21.0/${igScopedId}?fields=is_user_follow_business&access_token=${pageAccessToken}`
-    // 5s timeout -- Graph API is fast, anything longer means trouble
-    const response = await fetch(url, { signal: AbortSignal.timeout(5000) })
-    if (!response.ok) {
-      const errorText = await response.text()
-      console.error(`[webhook] Follow status check failed: ${response.status} ${errorText}`)
-      // Distinguish auth failures (fail closed) from transient (fail open)
-      if (response.status === 401 || response.status === 403) {
-        return { follows: null, error: 'auth' }
-      }
-      // 5xx, 429, network timeout, etc. → transient, fail open
-      return { follows: null, error: 'transient' }
+    const url = `https://graph.facebook.com/v26.0/${igScopedId}?fields=is_user_follow_business&access_token=${accessToken}`
+    const res = await fetch(url, { signal: AbortSignal.timeout(5000), cache: "no-store" })
+    const data = await res.json().catch(() => ({}))
+    if (data?.error) {
+      console.warn("[follow-check] error", data.error.code, data.error.message)
+      return { follows: null, error: data.error.code === 190 ? "auth" : "transient" }
     }
-    const data = await response.json()
-    const follows = data.is_user_follow_business === true
-    console.log(`[webhook] Follow check for ${igScopedId}: is_user_follow_business=${data.is_user_follow_business} => ${follows ? "FOLLOWS" : "NOT FOLLOWING"}`)
-    return { follows, error: undefined }
-  } catch (error: any) {
-    console.error("[webhook] Error checking follow status:", error)
-    // AbortSignal.timeout throws AbortError/TimeoutError -- both are transient
-    if (error?.name === "AbortError" || error?.name === "TimeoutError") {
-      return { follows: null, error: 'transient' }
+    if (typeof data.is_user_follow_business === "boolean") {
+      console.log(`[follow-check] ${igScopedId} follows=${data.is_user_follow_business}`)
+      return { follows: data.is_user_follow_business }
     }
-    // Network error → transient, fail open
-    return { follows: null, error: 'transient' }
+    console.warn("[follow-check] respons tanpa is_user_follow_business", JSON.stringify(data).slice(0, 200))
+    return { follows: null, error: "transient" }
+  } catch (e: any) {
+    console.warn("[follow-check] gagal:", e?.message)
+    return { follows: null, error: "transient" }
   }
 }
-
-// Unlock-attempt counter is in lib/unlock-tracking.ts -- uses Supabase
-// unlock_attempts table so the 3-attempt cap works across Vercel instances.
 
 export async function POST(request: NextRequest) {
   try {
     const rawBody = await request.text()
     const signature = request.headers.get("x-hub-signature-256")
     if (!isValidSignature(rawBody, signature)) {
-      // Hash prefixes are safe to log and let us tell a wrong secret from a mutated body.
-      const computed = APP_SECRETS.map(
-        (s, i) =>
-          `${i === 0 ? "IG" : "META"}:${crypto.createHmac("sha256", s).update(rawBody, "utf8").digest("hex").slice(0, 12)}`,
-      ).join(" ")
+      const computed = APP_SECRET
+        ? `IG:${crypto.createHmac("sha256", APP_SECRET).update(rawBody, "utf8").digest("hex").slice(0, 12)}`
+        : "NONE"
       console.error(
         `[webhook] 401: ${!signature ? "no x-hub-signature-256 header" : "signature mismatch"}; ` +
-          `secrets configured: ${APP_SECRETS.length}; received=${signature?.slice(7, 19) ?? "-"} computed=[${computed}] bodyLen=${rawBody.length}`,
+          `secret configured: ${Boolean(APP_SECRET)}; received=${signature?.slice(7, 19) ?? "-"} computed=[${computed}] bodyLen=${rawBody.length}`,
       )
       if (process.env.DISABLE_WEBHOOK_SIGNATURE_CHECK === "true") {
         console.warn("[webhook] SIGNATURE CHECK BYPASSED — remove DISABLE_WEBHOOK_SIGNATURE_CHECK after debugging")
@@ -204,12 +241,14 @@ export async function POST(request: NextRequest) {
     const supabase = await getSupabaseServerClient()
 
     for (const entry of body.entry) {
-      // Skip pure system events (echo / read / delivery)
+      // Clear pure system events (echo / read / delivery) without skipping comment changes
       if (entry.messaging) {
         const isSystemEvent = entry.messaging.every(
           (event: any) => event.read || event.delivery || (event.message && event.message.is_echo),
         )
-        if (isSystemEvent) continue
+        if (isSystemEvent) {
+          entry.messaging = []
+        }
       }
 
       const webhookId = entry.id
@@ -314,103 +353,52 @@ export async function POST(request: NextRequest) {
           }
           if (!match) continue
 
-                    const content = parseContent(match.response_content)
+          const content = parseContent(match.response_content)
 
-                    // Skip nested replies unless user opted in
-                    if (parentId && content.include_replies !== true) continue
+          // Skip nested replies unless user opted in
+          if (parentId && content.include_replies !== true) continue
 
-                    console.log(`[webhook] ✅ Comment match: "${match.name}"`)
+          console.log(`[webhook] ✅ Comment match: "${match.name}"`)
 
-                    // reply_mode: 'both' (default) | 'dm_only' | 'public_only'
-                    const replyMode = content.reply_mode || "both"
+          // reply_mode: 'both' (default) | 'dm_only' | 'public_only'
+          const replyMode = content.reply_mode || "both"
 
-                    // Helper: pick a public reply from user's rotation list (with defaults fallback)
-                    const getPublicReply = (): string => {
-                      const pool: string[] =
-                        Array.isArray(content.public_replies) && content.public_replies.filter(Boolean).length > 0
-                          ? content.public_replies.filter(Boolean)
-                          : DEFAULT_PUBLIC_REPLIES
-                      return pickRandom(pool)
-                    }
+          const getPublicReply = (): string => {
+            const pool: string[] =
+              Array.isArray(content.public_replies) && content.public_replies.filter(Boolean).length > 0
+                ? content.public_replies.filter(Boolean)
+                : DEFAULT_PUBLIC_REPLIES
+            return pickRandom(pool)
+          }
 
-                    // ===== FOLLOWER GATE FOR COMMENTS =====
-                    // The gate card is delivered as a *private reply* to the comment. recipient.id
-                    // alone won't open a DM with someone who has never messaged the account; private
-                    // replies to a comment need comment_id.
-                    if (content.check_follow === true) {
-                      const followResult = await verifyFollowStatus(senderId, user.access_token)
+          if (replyMode !== "dm_only") {
+            await replyToComment(user.access_token, commentId, getPublicReply())
+          }
 
-                      if (followResult.follows === true) {
-                        console.log(`[webhook] ✅ Comment follower gate: @${senderId} follows @${user.username} — sending content`)
-                        if (replyMode !== "dm_only") {
-                          await replyToComment(user.access_token, commentId, getPublicReply())
-                        }
-                        if (replyMode !== "public_only") {
-                          await sendAutomationResponse(
-                            user.access_token,
-                            { comment_id: commentId },
-                            content,
-                            { skipTyping: true },
-                          )
-                        }
-                      } else if (followResult.follows === false) {
-                        console.log(`[webhook] 🔒 Comment follower gate: @${senderId} doesn't follow @${user.username}`)
-                        if (replyMode !== "dm_only") {
-                          await replyToComment(user.access_token, commentId, getPublicReply())
-                        }
-                        if (replyMode !== "public_only") {
-                          await sendCardDM(
-                            user.access_token,
-                            { comment_id: commentId },
-                            buildFollowGateCard({ username: user.username, ruleId: match.id }),
-                          )
-                        }
-                      } else {
-                        // null → unverifiable. Distinguish auth vs transient.
-                        const isAuthError = followResult.error === 'auth'
-                        if (isAuthError) {
-                          // Auth/permission failure — fail CLOSED: send gate card
-                          console.warn(`[webhook] ⚠️ Comment follower gate auth failure for @${senderId}; sending gate`)
-                          if (replyMode !== "dm_only") {
-                            await replyToComment(user.access_token, commentId, getPublicReply())
-                          }
-                          if (replyMode !== "public_only") {
-                            await sendCardDM(
-                              user.access_token,
-                              { comment_id: commentId },
-                              buildFollowGateCard({ username: user.username, ruleId: match.id }),
-                            )
-                          }
-                        } else {
-                          // Transient failure — fail OPEN: deliver content (with public reply if allowed)
-                          console.warn(`[webhook] ⚠️ Comment follower gate transient failure for @${senderId}; failing open`)
-                          if (replyMode !== "dm_only") {
-                            await replyToComment(user.access_token, commentId, getPublicReply())
-                          }
-                          if (replyMode !== "public_only") {
-                            await sendAutomationResponse(
-                              user.access_token,
-                              { comment_id: commentId },
-                              content,
-                              { skipTyping: true },
-                            )
-                          }
-                        }
-                      }
-                    } else {
-                      // No follower check required — send normally
-                      if (replyMode !== "dm_only") {
-                        await replyToComment(user.access_token, commentId, getPublicReply())
-                      }
-                      if (replyMode !== "public_only") {
-                        await sendAutomationResponse(
-                          user.access_token,
-                          { comment_id: commentId },
-                          content,
-                          { skipTyping: true },
-                        )
-                      }
-                    }
+          if (replyMode === "public_only") continue
+
+          // ===== FOLLOW GATE UNTUK KOMENTAR =====
+          // Sudah follow (terverifikasi)  -> langsung kirim konten
+          // Belum follow / tidak bisa dicek -> kirim pesan "follow dulu" + tombol
+          if (content.check_follow === true) {
+            const followResult = await verifyFollowStatus(senderId, user.access_token)
+            if (followResult.follows === true) {
+              console.log(`[webhook] ✅ Komentar: @${senderId} sudah follow — kirim konten`)
+              await sendAutomationResponse(user.access_token, { comment_id: commentId }, content, {
+                skipTyping: true,
+              })
+            } else {
+              console.log(
+                `[webhook] 🔒 Komentar: @${senderId} follow=${followResult.follows} — kirim pesan follow dulu + tombol`,
+              )
+              const gate = await sendGate(user.access_token, { comment_id: commentId }, user, match.id, content, "first")
+              if (!gate.ok) console.error("[webhook] gagal kirim gate:", JSON.stringify(gate.error).slice(0, 300))
+            }
+          } else {
+            await sendAutomationResponse(user.access_token, { comment_id: commentId }, content, {
+              skipTyping: true,
+            })
+          }
         }
       }
 
@@ -466,41 +454,25 @@ export async function POST(request: NextRequest) {
           }
 
           if (match) {
-                                          console.log(`[webhook] ✨ Story match: "${match.name}"`)
-                                          const content = parseContent(match.response_content)
+            console.log(`[webhook] ✨ Story match: "${match.name}"`)
+            const content = parseContent(match.response_content)
 
-                                          if (content.check_follow === true) {
-                                            const followResult = await verifyFollowStatus(senderId, user.access_token)
-
-                                            if (followResult.follows === true) {
-                                              console.log(`[webhook] ✅ Story follower gate: @${senderId} follows @${user.username} — sending content`)
-                                              await sendAutomationResponse(user.access_token, { id: senderId }, content)
-                                            } else if (followResult.follows === false) {
-                                              console.log(`[webhook] 🔒 Story follower gate: @${senderId} doesn't follow @${user.username}`)
-                                              await sendCardDM(user.access_token, { id: senderId }, buildFollowGateCard({ username: user.username, ruleId: match.id }))
-                                            } else {
-                                              // null → unverifiable. Distinguish auth vs transient.
-                                              const isAuthError = followResult.error === 'auth'
-                                              if (isAuthError) {
-                                                // Auth failure — fail CLOSED: send gate
-                                                console.warn(`[webhook] ⚠️ Story follower gate auth failure for @${senderId}; sending gate`)
-                                                await sendCardDM(user.access_token, { id: senderId }, buildFollowGateCard({ username: user.username, ruleId: match.id }))
-                                              } else {
-                                                // Transient failure — fail OPEN: deliver content
-                                                console.warn(`[webhook] ⚠️ Story follower gate transient failure for @${senderId}; failing open`)
-                                                await sendAutomationResponse(user.access_token, { id: senderId }, content)
-                                              }
-                                            }
-                                          } else {
-                                            // No follower check required — send normally
-                                            await sendAutomationResponse(user.access_token, { id: senderId }, content)
-                                          }
-                                        }
+            if (content.check_follow === true) {
+              const followResult = await verifyFollowStatus(senderId, user.access_token)
+              if (followResult.follows === true) {
+                await sendAutomationResponse(user.access_token, { id: senderId }, content)
+              } else {
+                await sendGate(user.access_token, { id: senderId }, user, match.id, content, "first")
+              }
+            } else {
+              await sendAutomationResponse(user.access_token, { id: senderId }, content)
+            }
+          }
         }
       }
 
       // ============================================================
-      //  PART B: DIRECT MESSAGES
+      //  PART B: DIRECT MESSAGES (termasuk klik tombol "Udah follow")
       // ============================================================
       if (entry.messaging) {
         for (const event of entry.messaging) {
@@ -527,357 +499,180 @@ export async function POST(request: NextRequest) {
 
           console.log(`[webhook] 📩 DM from ${senderId}: "${triggerValue}"`)
 
-          // Inbox bookkeeping runs alongside delivery, not ahead of it. Always
-          // joined below so serverless shutdown cannot discard pending writes.
           const incomingSaved = (async () => {
-          let conv = null
-          try {
-            const { data: existing } = await supabase
-              .from("conversations")
-              .select("id")
-              .eq("user_id", user.id)
-              .eq("recipient_id", senderId)
-              .single()
-
-            if (!existing) {
-              let realUsername = `cnt_${senderId.slice(0, 5)}...`
-              const profile = await fetchProfile(user.access_token, senderId)
-              if (profile?.username) realUsername = profile.username
-
-              const { data: newConv } = await supabase
+            let conv = null
+            try {
+              const { data: existing } = await supabase
                 .from("conversations")
-                .insert({
-                  user_id: user.id,
-                  recipient_id: senderId,
-                  recipient_username: realUsername,
-                  last_message_at: new Date().toISOString(),
-                })
                 .select("id")
+                .eq("user_id", user.id)
+                .eq("recipient_id", senderId)
                 .single()
-              conv = newConv
-            } else {
-              conv = existing
-              await supabase
-                .from("conversations")
-                .update({ last_message_at: new Date().toISOString() })
-                .eq("id", existing.id)
-            }
 
-            if (conv) {
-              await supabase.from("messages").insert({
-                id: event.message?.mid || `mid_${Date.now()}_${Math.random()}`,
-                conversation_id: conv.id,
-                user_id: user.id,
-                sender_id: senderId,
-                sender_username: "User",
-                content: triggerValue,
-                is_from_instagram: true,
-              })
+              if (!existing) {
+                let realUsername = `cnt_${senderId.slice(0, 5)}...`
+                const profile = await fetchProfile(user.access_token, senderId)
+                if (profile?.username) realUsername = profile.username
+
+                const { data: newConv } = await supabase
+                  .from("conversations")
+                  .insert({
+                    user_id: user.id,
+                    recipient_id: senderId,
+                    recipient_username: realUsername,
+                    last_message_at: new Date().toISOString(),
+                  })
+                  .select("id")
+                  .single()
+                conv = newConv
+              } else {
+                conv = existing
+                await supabase
+                  .from("conversations")
+                  .update({ last_message_at: new Date().toISOString() })
+                  .eq("id", existing.id)
+              }
+
+              if (conv) {
+                await supabase.from("messages").insert({
+                  id: event.message?.mid || `mid_${Date.now()}_${Math.random()}`,
+                  conversation_id: conv.id,
+                  user_id: user.id,
+                  sender_id: senderId,
+                  sender_username: "User",
+                  content: triggerValue,
+                  is_from_instagram: true,
+                })
+              }
+            } catch (err) {
+              console.error("[webhook] Failed to save incoming message", err)
             }
-          } catch (err) {
-            console.error("[webhook] Failed to save incoming message", err)
-          }
-          return conv
+            return conv
           })()
 
+          // Simpan pesan keluar ke inbox
+          const saveOutgoing = async (result: any, text: string) => {
+            const conv = await incomingSaved
+            if (result?.ok && conv) {
+              try {
+                await supabase.from("messages").insert({
+                  id: `mid_reply_${Date.now()}_${Math.random()}`,
+                  conversation_id: conv.id,
+                  user_id: user.id,
+                  sender_id: user.business_account_id,
+                  sender_username: user.username,
+                  content: text,
+                  is_from_instagram: false,
+                })
+              } catch (e) {
+                console.error("[webhook] Failed to save outgoing message", e)
+              }
+            }
+          }
+
           try {
-          // ---------- Match automation ----------
-                    const dmAutomations = automations.filter((a: any) => a.trigger_source === "dm" || !a.trigger_source)
-                    let match = null
+            const dmAutomations = automations.filter((a: any) => a.trigger_source === "dm" || !a.trigger_source)
+            let match = null
 
-                    const isUnlockEvent = triggerType === "postback" && triggerValue.startsWith("UNLOCK_CONTENT_")
+            const isUnlockEvent = triggerType === "postback" && triggerValue.startsWith("UNLOCK_CONTENT_")
 
-                    if (triggerType === "postback") {
-                      if (isUnlockEvent) {
-                        const ruleId = triggerValue.replace("UNLOCK_CONTENT_", "")
-                        match = automations.find((a) => a.id === ruleId)
-                      } else if (triggerValue.startsWith("ICE_BREAKER_")) {
-                        const iceBreakerId = triggerValue.replace("ICE_BREAKER_", "")
-                        const { data: ib } = await supabase
-                          .from("ice_breakers")
-                          .select("*")
-                          .eq("id", iceBreakerId)
-                          .eq("user_id", user.id)
-                          .single()
-                        if (ib) {
-                          match = { name: "Ice Breaker: " + ib.question, response_content: { message: ib.response } }
-                        }
-                      } else {
-                        match = automations.find((a) => a.trigger_type === "postback" && a.trigger_value === triggerValue)
-                        // Quick reply payloads can also match keyword rules
-                        if (!match) {
-                          match = dmAutomations.find(
-                            (a) => a.trigger_type === "keyword" && keywordMatches(a.trigger_value, triggerValue.toLowerCase()),
-                          )
-                        }
-                      }
-                    } else {
-                      match = dmAutomations.find(
-                        (a) => a.trigger_type === "keyword" && keywordMatches(a.trigger_value, triggerValue),
-                      )
-                    }
+            if (triggerType === "postback") {
+              if (isUnlockEvent) {
+                const ruleId = triggerValue.replace("UNLOCK_CONTENT_", "")
+                match = automations.find((a) => a.id === ruleId)
+              } else if (triggerValue.startsWith("ICE_BREAKER_")) {
+                const iceBreakerId = triggerValue.replace("ICE_BREAKER_", "")
+                const { data: ib } = await supabase
+                  .from("ice_breakers")
+                  .select("*")
+                  .eq("id", iceBreakerId)
+                  .eq("user_id", user.id)
+                  .single()
+                if (ib) {
+                  match = { name: "Ice Breaker: " + ib.question, response_content: { message: ib.response } }
+                }
+              } else {
+                match = automations.find((a) => a.trigger_type === "postback" && a.trigger_value === triggerValue)
+                if (!match) {
+                  match = dmAutomations.find(
+                    (a) => a.trigger_type === "keyword" && keywordMatches(a.trigger_value, triggerValue.toLowerCase()),
+                  )
+                }
+              }
+            } else {
+              match = dmAutomations.find(
+                (a) => a.trigger_type === "keyword" && keywordMatches(a.trigger_value, triggerValue),
+              )
+            }
 
-                    if (!match) {
-                      // AI fallback: if no keyword rule matched, try AI auto-reply
-                      if (user.groq_auto_reply_enabled && triggerType !== "postback") {
-                        console.log(`[webhook] 🤖 No rule match — trying AI auto-reply for DM from ${senderId}`)
-                        await sendSenderAction(user.access_token, senderId, "mark_seen")
-                        const conv = await incomingSaved // AI needs history; keyword replies do not.
-                        const { data: recentMessages } = conv
-                          ? await supabase
-                              .from("messages")
-                              .select("content, is_from_instagram")
-                              .eq("conversation_id", conv.id)
-                              .order("created_at", { ascending: false })
-                              .limit(10)
-                          : { data: [] }
-                        const history = (recentMessages || []).reverse().map((message: any) => ({
-                          role: message.is_from_instagram ? "user" as const : "assistant" as const,
-                          content: message.content,
-                        }))
-                        const aiReply = await generateAIReply(triggerValue, user.ai_context || "", history, user.groq_api_key, user.ai_base_url, user.ai_model)
-                        if (aiReply) {
-                          await sendSenderAction(user.access_token, senderId, "typing_on")
-                          const result = await sendTextDM(user.access_token, { id: senderId }, aiReply)
-                          if (result?.ok && conv) {
-                            try {
-                              await supabase.from("messages").insert({
-                                id: `mid_ai_${Date.now()}_${Math.random()}`,
-                                conversation_id: conv.id,
-                                user_id: user.id,
-                                sender_id: user.business_account_id,
-                                sender_username: user.username,
-                                content: aiReply,
-                                is_from_instagram: false,
-                              })
-                            } catch (e) {
-                              console.error("[webhook] Failed to save AI reply", e)
-                            }
-                          }
-                        }
-                      }
-                      continue
-                    }
+            if (!match) {
+              if (user.groq_auto_reply_enabled && triggerType !== "postback") {
+                console.log(`[webhook] 🤖 No rule match — trying AI auto-reply for DM from ${senderId}`)
+                await sendSenderAction(user.access_token, senderId, "mark_seen")
+                const conv = await incomingSaved
+                const { data: recentMessages } = conv
+                  ? await supabase
+                      .from("messages")
+                      .select("content, is_from_instagram")
+                      .eq("conversation_id", conv.id)
+                      .order("created_at", { ascending: false })
+                      .limit(10)
+                  : { data: [] }
+                const history = (recentMessages || []).reverse().map((message: any) => ({
+                  role: message.is_from_instagram ? ("user" as const) : ("assistant" as const),
+                  content: message.content,
+                }))
+                const aiReply = await generateAIReply(triggerValue, user.ai_context || "", history, user.groq_api_key, user.ai_base_url, user.ai_model)
+                if (aiReply) {
+                  await sendSenderAction(user.access_token, senderId, "typing_on")
+                  const result = await sendTextDM(user.access_token, { id: senderId }, aiReply)
+                  await saveOutgoing(result, aiReply)
+                }
+              }
+              continue
+            }
 
-                    if (!match) continue
+            console.log(`[webhook] ✅ DM match: "${match.name}"`)
+            const content = parseContent(match.response_content)
 
-                    console.log(`[webhook] ✅ DM match: "${match.name}"`)
-                    const content = parseContent(match.response_content)
+            if (content.mark_seen !== false) {
+              await sendSenderAction(user.access_token, senderId, "mark_seen")
+            }
 
-                    // Mark message as seen for human-like flow
-                    if (content.mark_seen !== false) {
-                      await sendSenderAction(user.access_token, senderId, "mark_seen")
-                    }
+            // ---------- Follow gate ----------
+            if (content.check_follow === true) {
+              const followResult = await verifyFollowStatus(senderId, user.access_token)
 
-                    // ---------- Follow gate for DMs ----------
-                    const attemptKey = unlockKey(senderId, match.id)
-
-                    if (content.check_follow === true) {
-                      if (isUnlockEvent) {
-                        // Explicit unlock path: user tapped "I Followed!" — re-verify before delivering.
-                        // Rate-limit gate cards on unverifiable results; after N attempts, send a single
-                        // "we couldn't verify" message and stop responding for this sender+rule.
-                        const followResult = await verifyFollowStatus(senderId, user.access_token)
-
-                        if (followResult.follows === true) {
-                          await clearUnlockAttempts(attemptKey)
-                          console.log(`[webhook] ✅ DM unlock verified for @${senderId}`)
-                          const result = await sendAutomationResponse(user.access_token, { id: senderId }, content)
-                          const conv = await incomingSaved
-                          if (result?.ok && conv) {
-                            try {
-                              await supabase.from("messages").insert({
-                                id: `mid_reply_${Date.now()}_${Math.random()}`,
-                                conversation_id: conv.id,
-                                user_id: user.id,
-                                sender_id: user.business_account_id,
-                                sender_username: user.username,
-                                content: responsePreviewText(content),
-                                is_from_instagram: false,
-                              })
-                            } catch (e) {
-                              console.error("[webhook] Failed to save outgoing message", e)
-                            }
-                          }
-                        } else if (followResult.follows === false) {
-                          await clearUnlockAttempts(attemptKey)
-                          console.log(`[webhook] ❌ DM unlock rejected: @${senderId} still doesn't follow`)
-                          const result = await sendCardDM(user.access_token, { id: senderId }, buildFollowGateCard({ username: user.username, ruleId: match.id, title: "❌ Not Following Yet!", subtitle: `We couldn't verify your follow. Please follow @${user.username} and click the button again.` }))
-                          const conv = await incomingSaved
-                          if (result?.ok && conv) {
-                            try {
-                              await supabase.from("messages").insert({
-                                id: `mid_reply_${Date.now()}_${Math.random()}`,
-                                conversation_id: conv.id,
-                                user_id: user.id,
-                                sender_id: user.business_account_id,
-                                sender_username: user.username,
-                                content: "[Verification Failed]",
-                                is_from_instagram: false,
-                              })
-                            } catch (e) {
-                              console.error("[webhook] Failed to save outgoing message", e)
-                            }
-                          }
-                        } else {
-                                                  // null → unverifiable. Cap the loop.
-                                                  const attempts = await bumpUnlockAttempt(attemptKey)
-                                                  if (attempts > UNLOCK_GATE_MAX_ATTEMPTS) {
-                                                    await clearUnlockAttempts(attemptKey)
-                                                    console.warn(`[webhook] ⚠️ DM unlock gate capped after ${attempts} unverifiable attempts for @${senderId} / rule ${match.id}`)
-                                                    const result = await sendTextDM(
-                                                      user.access_token,
-                                                      { id: senderId },
-                                                      "⚠️ We couldn't verify your follow yet. Please reach out if this keeps happening.",
-                                                    )
-                                                    const conv = await incomingSaved
-                                                    if (result?.ok && conv) {
-                                                      try {
-                                                        await supabase.from("messages").insert({
-                                                          id: `mid_reply_${Date.now()}_${Math.random()}`,
-                                                          conversation_id: conv.id,
-                                                          user_id: user.id,
-                                                          sender_id: user.business_account_id,
-                                                          sender_username: user.username,
-                                                          content: "[Verification Unavailable — capped]",
-                                                          is_from_instagram: false,
-                                                        })
-                                                      } catch (e) {
-                                                        console.error("[webhook] Failed to save outgoing message", e)
-                                                      }
-                                                    }
-                                                  } else {
-                                                    console.warn(`[webhook] ⚠️ DM unlock unverifiable (attempt ${attempts}/${UNLOCK_GATE_MAX_ATTEMPTS}) for @${senderId}`)
-                                                    const result = await sendCardDM(user.access_token, { id: senderId }, buildFollowGateCard({ username: user.username, ruleId: match.id, subtitle: `Please follow @${user.username} to see this!` }))
-                                                    const conv = await incomingSaved
-                                                    if (result?.ok && conv) {
-                                                      try {
-                                                        await supabase.from("messages").insert({
-                                                          id: `mid_reply_${Date.now()}_${Math.random()}`,
-                                                          conversation_id: conv.id,
-                                                          user_id: user.id,
-                                                          sender_id: user.business_account_id,
-                                                          sender_username: user.username,
-                                                          content: `[Locked Content Gate — attempt ${attempts}/${UNLOCK_GATE_MAX_ATTEMPTS}]`,
-                                                          is_from_instagram: false,
-                                                        })
-                                                      } catch (e) {
-                                                        console.error("[webhook] Failed to save outgoing message", e)
-                                                      }
-                                                    }
-                                                  }
-                                                }
-                                              } else {
-                                                // Initial keyword/postback (not the unlock event) — verify once before locking
-                                                const followResult = await verifyFollowStatus(senderId, user.access_token)
-
-                                                if (followResult.follows === true) {
-                          await clearUnlockAttempts(attemptKey)
-                          console.log(`[webhook] ✅ DM follower gate: @${senderId} follows @${user.username} — sending content`)
-                          const result = await sendAutomationResponse(user.access_token, { id: senderId }, content)
-                          const conv = await incomingSaved
-                          if (result?.ok && conv) {
-                            try {
-                              await supabase.from("messages").insert({
-                                id: `mid_reply_${Date.now()}_${Math.random()}`,
-                                conversation_id: conv.id,
-                                user_id: user.id,
-                                sender_id: user.business_account_id,
-                                sender_username: user.username,
-                                content: responsePreviewText(content),
-                                is_from_instagram: false,
-                              })
-                            } catch (e) {
-                              console.error("[webhook] Failed to save outgoing message", e)
-                            }
-                          }
-                        } else if (followResult.follows === false) {
-                          await clearUnlockAttempts(attemptKey)
-                          console.log(`[webhook] 🔒 DM follower gate: @${senderId} doesn't follow @${user.username}`)
-                          const result = await sendCardDM(user.access_token, { id: senderId }, buildFollowGateCard({ username: user.username, ruleId: match.id, subtitle: `Please follow @${user.username} to see this!` }))
-                          const conv = await incomingSaved
-                          if (result?.ok && conv) {
-                            try {
-                              await supabase.from("messages").insert({
-                                id: `mid_reply_${Date.now()}_${Math.random()}`,
-                                conversation_id: conv.id,
-                                user_id: user.id,
-                                sender_id: user.business_account_id,
-                                sender_username: user.username,
-                                content: "[Locked Content Gate]",
-                                is_from_instagram: false,
-                              })
-                            } catch (e) {
-                              console.error("[webhook] Failed to save outgoing message", e)
-                            }
-                          }
-                        } else {
-                          // null → unverifiable. Distinguish auth vs transient. Auth fail-CLOSED:
-                          // send gate, don't deliver content (matches comment/story branches).
-                          // Only transient 5xx/timeouts fail OPEN and deliver content.
-                          const isAuthError = followResult.error === 'auth'
-                          if (isAuthError) {
-                            console.warn(`[webhook] ⚠️ DM follower gate auth failure for @${senderId}; sending gate`)
-                            const result = await sendCardDM(user.access_token, { id: senderId }, buildFollowGateCard({ username: user.username, ruleId: match.id, title: "❌ Verification Failed", subtitle: `We can't verify your follow status. Please follow @${user.username} and try again.` }))
-                            const conv = await incomingSaved
-                            if (result?.ok && conv) {
-                              try {
-                                await supabase.from("messages").insert({
-                                  id: `mid_reply_${Date.now()}_${Math.random()}`,
-                                  conversation_id: conv.id,
-                                  user_id: user.id,
-                                  sender_id: user.business_account_id,
-                                  sender_username: user.username,
-                                  content: "[Auth Failure — Gate Sent]",
-                                  is_from_instagram: false,
-                                })
-                              } catch (e) {
-                                console.error("[webhook] Failed to save outgoing message", e)
-                              }
-                            }
-                          } else {
-                            // Transient failure — fail OPEN on initial trigger
-                            console.warn(`[webhook] ⚠️ DM follower gate transient failure for @${senderId}; failing open on initial trigger`)
-                            const result = await sendAutomationResponse(user.access_token, { id: senderId }, content)
-                            const conv = await incomingSaved
-                            if (result?.ok && conv) {
-                              try {
-                                await supabase.from("messages").insert({
-                                  id: `mid_reply_${Date.now()}_${Math.random()}`,
-                                  conversation_id: conv.id,
-                                  user_id: user.id,
-                                  sender_id: user.business_account_id,
-                                  sender_username: user.username,
-                                  content: responsePreviewText(content),
-                                  is_from_instagram: false,
-                                })
-                              } catch (e) {
-                                console.error("[webhook] Failed to save outgoing message", e)
-                              }
-                            }
-                          }
-                        }
-                      }
-                    } else {
-                      // No follower check required
-                      const result = await sendAutomationResponse(user.access_token, { id: senderId }, content)
-                      const conv = await incomingSaved
-                      if (result?.ok && conv) {
-                        try {
-                          await supabase.from("messages").insert({
-                            id: `mid_reply_${Date.now()}_${Math.random()}`,
-                            conversation_id: conv.id,
-                            user_id: user.id,
-                            sender_id: user.business_account_id,
-                            sender_username: user.username,
-                            content: responsePreviewText(content),
-                            is_from_instagram: false,
-                          })
-                        } catch (e) {
-                          console.error("[webhook] Failed to save outgoing message", e)
-                        }
-                      }
-                    }
+              if (isUnlockEvent) {
+                // User menekan tombol "Udah follow"
+                if (followResult.follows === false) {
+                  console.log(`[webhook] ❌ Unlock ditolak: @${senderId} belum follow`)
+                  const result = await sendGate(user.access_token, { id: senderId }, user, match.id, content, "retry")
+                  await saveOutgoing(result, "[Belum follow — pesan follow dikirim ulang]")
+                } else {
+                  if (followResult.follows === null) {
+                    console.warn(`[webhook] ⚠️ Follow tidak bisa dicek untuk ${senderId}; konten tetap dikirim`)
+                  } else {
+                    console.log(`[webhook] ✅ Unlock berhasil untuk @${senderId}`)
+                  }
+                  const result = await sendAutomationResponse(user.access_token, { id: senderId }, content)
+                  await saveOutgoing(result, responsePreviewText(content))
+                }
+              } else {
+                // Pemicu DM biasa (bukan tombol)
+                if (followResult.follows === true) {
+                  const result = await sendAutomationResponse(user.access_token, { id: senderId }, content)
+                  await saveOutgoing(result, responsePreviewText(content))
+                } else {
+                  const result = await sendGate(user.access_token, { id: senderId }, user, match.id, content, "first")
+                  await saveOutgoing(result, "[Pesan follow dulu + tombol]")
+                }
+              }
+            } else {
+              // Tanpa pengecekan follow
+              const result = await sendAutomationResponse(user.access_token, { id: senderId }, content)
+              await saveOutgoing(result, responsePreviewText(content))
+            }
           } finally {
             await incomingSaved
           }
